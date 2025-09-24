@@ -6,6 +6,9 @@
 (define-constant err-unauthorized (err u104))
 (define-constant err-invalid-state (err u105))
 (define-constant err-expired (err u106))
+(define-constant err-zone-not-found (err u107))
+(define-constant err-invalid-zone-bounds (err u108))
+(define-constant err-surge-calculation-error (err u109))
 
 (define-data-var next-ride-id uint u1)
 
@@ -37,16 +40,50 @@
   { amount: uint }
 )
 
-(define-data-var platform-fee-rate uint u250)
+(define-map surge-zones
+  { zone-id: uint }
+  {
+    name: (string-ascii 50),
+    min-lat: int,
+    max-lat: int,
+    min-lon: int,
+    max-lon: int,
+    base-multiplier: uint,
+    is-active: bool
+  }
+)
 
-(define-public (request-ride (pickup-lat int) (pickup-lon int) (dropoff-lat int) (dropoff-lon int) (fare uint))
+(define-map zone-demand
+  { zone-id: uint }
+  {
+    active-requests: uint,
+    available-drivers: uint,
+    recent-completions: uint,
+    last-updated: uint,
+    current-multiplier: uint
+  }
+)
+
+(define-map ride-zone-mapping
+  { ride-id: uint }
+  { zone-id: uint }
+)
+
+(define-data-var platform-fee-rate uint u250)
+(define-data-var next-zone-id uint u1)
+(define-data-var surge-update-interval uint u10)
+
+(define-public (request-ride (pickup-lat int) (pickup-lon int) (dropoff-lat int) (dropoff-lon int) (base-fare uint))
   (let 
     (
       (ride-id (var-get next-ride-id))
       (expires-at (+ stacks-block-height u144))
+      (zone-id-opt (find-zone-for-location pickup-lat pickup-lon))
+      (surge-multiplier (get-current-surge-multiplier zone-id-opt))
+      (final-fare (* base-fare surge-multiplier (/ u10000)))
     )
-    (asserts! (> fare u0) err-insufficient-funds)
-    (try! (stx-transfer? fare tx-sender (as-contract tx-sender)))
+    (asserts! (> base-fare u0) err-insufficient-funds)
+    (try! (stx-transfer? final-fare tx-sender (as-contract tx-sender)))
     
     (map-set rides
       { ride-id: ride-id }
@@ -57,7 +94,7 @@
         pickup-lon: pickup-lon,
         dropoff-lat: dropoff-lat,
         dropoff-lon: dropoff-lon,
-        fare: fare,
+        fare: final-fare,
         status: "requested",
         created-at: stacks-block-height,
         accepted-at: none,
@@ -66,9 +103,42 @@
       }
     )
     
-    (map-set escrow-balances { ride-id: ride-id } { amount: fare })
+    (map-set escrow-balances { ride-id: ride-id } { amount: final-fare })
+    (match zone-id-opt
+      zone-id (begin
+        (map-set ride-zone-mapping { ride-id: ride-id } { zone-id: zone-id })
+        (increment-zone-requests zone-id)
+      )
+      true
+    )
+    
     (var-set next-ride-id (+ ride-id u1))
     (ok ride-id)
+  )
+)
+
+(define-private (get-current-surge-multiplier (zone-id-opt (optional uint)))
+  (match zone-id-opt
+    zone-id
+    (match (map-get? zone-demand { zone-id: zone-id })
+      demand (get current-multiplier demand)
+      u10000
+    )
+    u10000
+  )
+)
+
+(define-private (increment-zone-requests (zone-id uint))
+  (match (map-get? zone-demand { zone-id: zone-id })
+    demand
+    (map-set zone-demand
+      { zone-id: zone-id }
+      (merge demand { 
+        active-requests: (+ (get active-requests demand) u1),
+        last-updated: stacks-block-height
+      })
+    )
+    false
   )
 )
 
@@ -188,6 +258,111 @@
   )
 )
 
+(define-public (create-surge-zone 
+  (name (string-ascii 50)) 
+  (min-lat int) (max-lat int) 
+  (min-lon int) (max-lon int) 
+  (base-multiplier uint))
+  (let ((zone-id (var-get next-zone-id)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (and (< min-lat max-lat) (< min-lon max-lon)) err-invalid-zone-bounds)
+    (asserts! (>= base-multiplier u10000) err-invalid-state)
+    
+    (map-set surge-zones 
+      { zone-id: zone-id }
+      {
+        name: name,
+        min-lat: min-lat,
+        max-lat: max-lat,
+        min-lon: min-lon,
+        max-lon: max-lon,
+        base-multiplier: base-multiplier,
+        is-active: true
+      })
+    
+    (map-set zone-demand
+      { zone-id: zone-id }
+      {
+        active-requests: u0,
+        available-drivers: u0,
+        recent-completions: u0,
+        last-updated: stacks-block-height,
+        current-multiplier: base-multiplier
+      })
+    
+    (var-set next-zone-id (+ zone-id u1))
+    (ok zone-id)
+  )
+)
+
+(define-public (update-zone-demand (zone-id uint) (driver-count-change int))
+  (let ((demand (unwrap! (map-get? zone-demand { zone-id: zone-id }) err-zone-not-found))
+        (zone (unwrap! (map-get? surge-zones { zone-id: zone-id }) err-zone-not-found)))
+    (asserts! (get is-active zone) err-invalid-state)
+    
+    (let ((new-driver-count (if (>= driver-count-change 0) 
+                              (+ (get available-drivers demand) (to-uint driver-count-change))
+                              (if (> (get available-drivers demand) (to-uint (abs driver-count-change)))
+                                (- (get available-drivers demand) (to-uint (abs driver-count-change)))
+                                u0)))
+          (new-multiplier (calculate-surge-multiplier zone-id)))
+      
+      (map-set zone-demand
+        { zone-id: zone-id }
+        (merge demand {
+          available-drivers: new-driver-count,
+          last-updated: stacks-block-height,
+          current-multiplier: new-multiplier
+        }))
+      
+      (ok new-multiplier)
+    )
+  )
+)
+
+(define-private (calculate-surge-multiplier (zone-id uint))
+  (let ((demand (unwrap! (map-get? zone-demand { zone-id: zone-id }) u10000))
+        (zone (unwrap! (map-get? surge-zones { zone-id: zone-id }) u10000))
+        (base-multiplier (get base-multiplier zone))
+        (requests (get active-requests demand))
+        (drivers (get available-drivers demand)))
+    
+    (if (or (is-eq drivers u0) (is-eq requests u0))
+      base-multiplier
+      (let ((demand-ratio (/ (* requests u100) drivers)))
+        (if (> demand-ratio u150)
+          (* base-multiplier u20000 (/ u10000))
+          (if (> demand-ratio u120)
+            (* base-multiplier u15000 (/ u10000))
+            (if (> demand-ratio u80)
+              base-multiplier
+              (* base-multiplier u8000 (/ u10000)))))
+      )
+    )
+  )
+)
+
+(define-private (find-zone-for-location (lat int) (lon int))
+  (let ((zone-id u1))
+    (if (is-location-in-zone lat lon zone-id)
+      (some zone-id)
+      none
+    )
+  )
+)
+
+(define-private (is-location-in-zone (lat int) (lon int) (zone-id uint))
+  (match (map-get? surge-zones { zone-id: zone-id })
+    zone
+    (and 
+      (and (>= lat (get min-lat zone)) (<= lat (get max-lat zone)))
+      (and (>= lon (get min-lon zone)) (<= lon (get max-lon zone)))
+      (get is-active zone)
+    )
+    false
+  )
+)
+
 (define-read-only (get-ride (ride-id uint))
   (map-get? rides { ride-id: ride-id })
 )
@@ -247,4 +422,47 @@
 
 (define-read-only (get-ride-count)
   (- (var-get next-ride-id) u1)
+)
+
+(define-read-only (get-surge-zone (zone-id uint))
+  (map-get? surge-zones { zone-id: zone-id })
+)
+
+(define-read-only (get-zone-demand-info (zone-id uint))
+  (map-get? zone-demand { zone-id: zone-id })
+)
+
+(define-read-only (get-current-surge-rate (pickup-lat int) (pickup-lon int))
+  (let ((zone-id-opt (find-zone-for-location pickup-lat pickup-lon)))
+    (match zone-id-opt
+      zone-id
+      (match (map-get? zone-demand { zone-id: zone-id })
+        demand (some (get current-multiplier demand))
+        (some u10000)
+      )
+      (some u10000)
+    )
+  )
+)
+
+(define-read-only (calculate-ride-fare (pickup-lat int) (pickup-lon int) (base-fare uint))
+  (let ((zone-id-opt (find-zone-for-location pickup-lat pickup-lon))
+        (surge-multiplier (get-current-surge-multiplier zone-id-opt)))
+    (some (* base-fare surge-multiplier (/ u10000)))
+  )
+)
+
+(define-read-only (get-ride-zone (ride-id uint))
+  (map-get? ride-zone-mapping { ride-id: ride-id })
+)
+
+(define-read-only (get-zone-count)
+  (- (var-get next-zone-id) u1)
+)
+
+(define-read-only (is-surge-active (zone-id uint))
+  (match (map-get? zone-demand { zone-id: zone-id })
+    demand (some (> (get current-multiplier demand) u10000))
+    none
+  )
 )
