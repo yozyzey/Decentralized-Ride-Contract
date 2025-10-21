@@ -9,6 +9,10 @@
 (define-constant err-zone-not-found (err u107))
 (define-constant err-invalid-zone-bounds (err u108))
 (define-constant err-surge-calculation-error (err u109))
+(define-constant err-driver-not-registered (err u110))
+(define-constant err-insufficient-performance (err u111))
+(define-constant err-bonus-already-claimed (err u112))
+(define-constant err-bonus-pool-empty (err u113))
 
 (define-data-var next-ride-id uint u1)
 
@@ -69,9 +73,37 @@
   { zone-id: uint }
 )
 
+(define-map driver-stats
+  { driver: principal }
+  {
+    total-rides: uint,
+    completed-rides: uint,
+    cancelled-rides: uint,
+    total-earnings: uint,
+    average-rating: uint,
+    rating-count: uint,
+    consecutive-completions: uint,
+    last-bonus-claim: uint,
+    total-bonuses-earned: uint,
+    registration-block: uint
+  }
+)
+
+(define-map ride-performance
+  { ride-id: uint }
+  {
+    on-time-pickup: bool,
+    route-efficiency: uint,
+    customer-satisfaction: uint,
+    bonus-eligible: bool
+  }
+)
+
 (define-data-var platform-fee-rate uint u250)
 (define-data-var next-zone-id uint u1)
 (define-data-var surge-update-interval uint u10)
+(define-data-var driver-bonus-pool uint u0)
+(define-data-var bonus-claim-interval uint u1008)
 
 (define-public (request-ride (pickup-lat int) (pickup-lon int) (dropoff-lat int) (dropoff-lon int) (base-fare uint))
   (let 
@@ -142,10 +174,32 @@
   )
 )
 
+(define-public (register-driver)
+  (let ((driver tx-sender))
+    (asserts! (is-none (map-get? driver-stats { driver: driver })) err-already-exists)
+    (map-set driver-stats
+      { driver: driver }
+      {
+        total-rides: u0,
+        completed-rides: u0,
+        cancelled-rides: u0,
+        total-earnings: u0,
+        average-rating: u0,
+        rating-count: u0,
+        consecutive-completions: u0,
+        last-bonus-claim: u0,
+        total-bonuses-earned: u0,
+        registration-block: stacks-block-height
+      })
+    (ok true)
+  )
+)
+
 (define-public (accept-ride (ride-id uint))
   (let 
     (
       (ride (unwrap! (map-get? rides { ride-id: ride-id }) err-not-found))
+      (driver-data (unwrap! (map-get? driver-stats { driver: tx-sender }) err-driver-not-registered))
     )
     (asserts! (is-eq (get status ride) "requested") err-invalid-state)
     (asserts! (< stacks-block-height (get expires-at ride)) err-expired)
@@ -156,6 +210,13 @@
         driver: (some tx-sender),
         status: "accepted",
         accepted-at: (some stacks-block-height)
+      })
+    )
+    
+    (map-set driver-stats
+      { driver: tx-sender }
+      (merge driver-data {
+        total-rides: (+ (get total-rides driver-data) u1)
       })
     )
     (ok true)
@@ -188,13 +249,16 @@
       (fare (get amount escrow))
       (platform-fee (/ (* fare (var-get platform-fee-rate)) u10000))
       (driver-payment (- fare platform-fee))
+      (driver-data (unwrap! (map-get? driver-stats { driver: driver }) err-driver-not-registered))
+      (bonus-contribution (/ platform-fee u10))
     )
     (asserts! (is-eq tx-sender driver) err-unauthorized)
     (asserts! (is-eq (get status ride) "in-progress") err-invalid-state)
     (asserts! (is-near-location (get dropoff-lat ride) (get dropoff-lon ride) actual-dropoff-lat actual-dropoff-lon) err-invalid-state)
     
     (try! (as-contract (stx-transfer? driver-payment tx-sender driver)))
-    (try! (as-contract (stx-transfer? platform-fee tx-sender contract-owner)))
+    (try! (as-contract (stx-transfer? (- platform-fee bonus-contribution) tx-sender contract-owner)))
+    (var-set driver-bonus-pool (+ (var-get driver-bonus-pool) bonus-contribution))
     
     (map-set rides
       { ride-id: ride-id }
@@ -202,6 +266,25 @@
         status: "completed",
         completed-at: (some stacks-block-height)
       })
+    )
+    
+    (map-set driver-stats
+      { driver: driver }
+      (merge driver-data {
+        completed-rides: (+ (get completed-rides driver-data) u1),
+        total-earnings: (+ (get total-earnings driver-data) driver-payment),
+        consecutive-completions: (+ (get consecutive-completions driver-data) u1)
+      })
+    )
+    
+    (map-set ride-performance
+      { ride-id: ride-id }
+      {
+        on-time-pickup: true,
+        route-efficiency: u100,
+        customer-satisfaction: u5,
+        bonus-eligible: true
+      }
     )
     
     (map-delete escrow-balances { ride-id: ride-id })
@@ -244,6 +327,21 @@
     (map-set user-ratings
       { user: user }
       { total-rating: new-total, rating-count: new-count }
+    )
+    
+    (match (map-get? driver-stats { driver: user })
+      driver-data
+      (let ((new-avg-rating (/ (+ (* (get average-rating driver-data) (get rating-count driver-data)) rating)
+                               (+ (get rating-count driver-data) u1))))
+        (map-set driver-stats
+          { driver: user }
+          (merge driver-data {
+            average-rating: new-avg-rating,
+            rating-count: (+ (get rating-count driver-data) u1)
+          })
+        )
+      )
+      true
     )
     (ok true)
   )
@@ -464,5 +562,131 @@
   (match (map-get? zone-demand { zone-id: zone-id })
     demand (some (> (get current-multiplier demand) u10000))
     none
+  )
+)
+
+(define-public (claim-performance-bonus)
+  (let ((driver tx-sender)
+        (driver-data (unwrap! (map-get? driver-stats { driver: driver }) err-driver-not-registered))
+        (blocks-since-last-claim (- stacks-block-height (get last-bonus-claim driver-data)))
+        (bonus-pool (var-get driver-bonus-pool)))
+    
+    (asserts! (>= blocks-since-last-claim (var-get bonus-claim-interval)) err-bonus-already-claimed)
+    (asserts! (> bonus-pool u0) err-bonus-pool-empty)
+    
+    (let ((performance-score (calculate-driver-performance-score driver))
+          (bonus-amount (calculate-bonus-amount driver performance-score bonus-pool)))
+      
+      (asserts! (>= performance-score u70) err-insufficient-performance)
+      (asserts! (>= bonus-pool bonus-amount) err-bonus-pool-empty)
+      
+      (try! (as-contract (stx-transfer? bonus-amount tx-sender driver)))
+      (var-set driver-bonus-pool (- bonus-pool bonus-amount))
+      
+      (map-set driver-stats
+        { driver: driver }
+        (merge driver-data {
+          last-bonus-claim: stacks-block-height,
+          total-bonuses-earned: (+ (get total-bonuses-earned driver-data) bonus-amount),
+          consecutive-completions: u0
+        })
+      )
+      
+      (ok bonus-amount)
+    )
+  )
+)
+
+(define-private (calculate-driver-performance-score (driver principal))
+  (let ((driver-data (unwrap! (map-get? driver-stats { driver: driver }) u0)))
+    (let ((completion-rate (if (> (get total-rides driver-data) u0)
+                             (/ (* (get completed-rides driver-data) u100) (get total-rides driver-data))
+                             u0))
+          (avg-rating (get average-rating driver-data))
+          (consecutive-bonus (min (get consecutive-completions driver-data) u10)))
+      (+ (/ (* completion-rate u40) u100)
+         (/ (* avg-rating u40) u5)
+         (/ (* consecutive-bonus u20) u10))
+    )
+  )
+)
+
+(define-private (calculate-bonus-amount (driver principal) (performance-score uint) (pool uint))
+  (let ((driver-data (unwrap! (map-get? driver-stats { driver: driver }) u0))
+        (base-share (/ pool u100)))
+    (if (>= performance-score u90)
+      (* base-share u5)
+      (if (>= performance-score u80)
+        (* base-share u3)
+        (* base-share u2))
+    )
+  )
+)
+
+(define-private (min (a uint) (b uint))
+  (if (<= a b) a b)
+)
+
+(define-read-only (get-driver-stats (driver principal))
+  (map-get? driver-stats { driver: driver })
+)
+
+(define-read-only (get-driver-performance-score (driver principal))
+  (ok (calculate-driver-performance-score driver))
+)
+
+(define-read-only (get-bonus-pool-balance)
+  (var-get driver-bonus-pool)
+)
+
+(define-read-only (can-claim-bonus (driver principal))
+  (match (map-get? driver-stats { driver: driver })
+    driver-data
+    (let ((blocks-since-last (- stacks-block-height (get last-bonus-claim driver-data)))
+          (performance-score (calculate-driver-performance-score driver)))
+      (ok {
+        eligible: (and (>= blocks-since-last (var-get bonus-claim-interval))
+                      (>= performance-score u70)
+                      (> (var-get driver-bonus-pool) u0)),
+        performance-score: performance-score,
+        blocks-until-eligible: (if (>= blocks-since-last (var-get bonus-claim-interval))
+                                u0
+                                (- (var-get bonus-claim-interval) blocks-since-last)),
+        estimated-bonus: (calculate-bonus-amount driver performance-score (var-get driver-bonus-pool))
+      })
+    )
+    err-driver-not-registered
+  )
+)
+
+(define-read-only (get-driver-completion-rate (driver principal))
+  (match (map-get? driver-stats { driver: driver })
+    driver-data
+    (if (> (get total-rides driver-data) u0)
+      (some (/ (* (get completed-rides driver-data) u100) (get total-rides driver-data)))
+      (some u0)
+    )
+    none
+  )
+)
+
+(define-read-only (get-ride-performance (ride-id uint))
+  (map-get? ride-performance { ride-id: ride-id })
+)
+
+(define-read-only (get-top-driver-stats (driver principal))
+  (match (map-get? driver-stats { driver: driver })
+    driver-data
+    (ok {
+      completion-rate: (if (> (get total-rides driver-data) u0)
+                         (/ (* (get completed-rides driver-data) u100) (get total-rides driver-data))
+                         u0),
+      average-rating: (get average-rating driver-data),
+      total-earnings: (get total-earnings driver-data),
+      total-bonuses: (get total-bonuses-earned driver-data),
+      consecutive-streak: (get consecutive-completions driver-data),
+      performance-score: (calculate-driver-performance-score driver)
+    })
+    err-driver-not-registered
   )
 )
